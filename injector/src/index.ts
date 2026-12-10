@@ -31,6 +31,7 @@ import { readdirSync, statSync, readFileSync, writeFileSync, existsSync, mkdirSy
 import { join, relative, dirname, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
+import { validateStagedSource } from './staged-source.js'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1500,6 +1501,8 @@ export function apply(ctx: AppContext, config: Config): void {
     output: { schema: { type: 'string' }, render: (_a: unknown, v: unknown) => [{ type: 'text', text: String(v) }] },
     async execute(args: any) {
       if (!args.name || !/^[a-zA-Z0-9_-]+$/.test(args.name)) return 'ERROR: name 缺失或含非法字符'
+      const sourceError = validateStagedSource(String(args.execute))
+      if (sourceError) return sourceError
       if (staged.has(args.name)) return `ERROR: staging 已存在同名工具（${args.name}），先 dev_stage_demote 或换个名`
       let fn: Function
       try {
