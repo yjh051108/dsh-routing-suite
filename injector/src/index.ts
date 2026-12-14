@@ -32,6 +32,7 @@ import { join, relative, dirname, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { detachCache, requirePlugin, restoreCache } from './reload-cache.js'
 
 // ═══════════════════════════════════════════════════════════════════════
 // A: 插件生产线模板（dev_scaffold_plugin）——四种形态骨架：
@@ -991,20 +992,10 @@ export function apply(ctx: AppContext, config: Config): void {
       // ⚠️ 预检失败（拒绝自杀）时必须**恢复缓存**：purge 后旧模块 job 已丢，
       // 注入器虽继续运行（fiber 在内存）但 loadCache 空 → 下次自重载报
       // 「缓存中无匹配」无法执行（实测踩坑）。
-      // ⚠️ loadCache 是 Node 内部特殊 Map：写入必须 Map.prototype.set.call
-      // （直接 .set() 触发内部参数校验，对 ModuleJob 抛 "type must be string"，
-      // 实测踩坑）。
-      const precheckBackup = new Map<string, unknown>()
-      for (const u of urls) {
-        precheckBackup.set(u, loadCache.get(u))
-        Map.prototype.delete.call(loadCache, u)
-      }
-      const restorePrecheckCache = (): void => {
-        for (const [u, job] of precheckBackup) {
-          if (job === undefined) Map.prototype.delete.call(loadCache, u)
-          else Map.prototype.set.call(loadCache, u, job)
-        }
-      }
+      // ⚠️ loadCache 是 Node 内部特殊 Map：备份与恢复都走 Map.prototype
+      // （见 reload-cache.ts）。
+      const precheckBackup = detachCache(loadCache, urls)
+      const restorePrecheckCache = (): void => restoreCache(loadCache, precheckBackup)
       try {
         const probeNs = await ctx.loader.import(entryUrlFinal, () => [])
         const probe = ctx.loader.unwrapExports(probeNs)
@@ -1155,13 +1146,9 @@ export function apply(ctx: AppContext, config: Config): void {
     }
     if (!oldJobUsable) {
       // 清缓存 + 直接重 import（无旧代可回滚，失败则保留旧缓存原样）
-      const backup = new Map<string, any>()
-      for (const u of urls) {
-        backup.set(u, loadCache.get(u))
-        Map.prototype.delete.call(loadCache, u)
-      }
+      const backup = detachCache(loadCache, urls)
       try {
-        const fresh = ctx.loader.unwrapExports(await ctx.loader.import(entryUrlFinal, () => []))
+        const fresh = requirePlugin(ctx.loader.unwrapExports(await ctx.loader.import(entryUrlFinal, () => [])))
         for (const entry of ctx.loader.entries()) {
           const opts = entry.options as { name?: string; id?: string }
           if (opts?.name && String(opts.name).includes(match)) {
@@ -1184,7 +1171,7 @@ export function apply(ctx: AppContext, config: Config): void {
         }
         return `OK: ${match} 坏缓存兜底重载完成（无旧代回滚）`
       } catch (e) {
-        for (const [u, job] of backup) loadCache.set(u, job)
+        restoreCache(loadCache, backup)
         return 'ERROR: 兜底 import 失败，已恢复原缓存: ' + (e instanceof Error ? e.stack : String(e))
       }
     }
@@ -1198,20 +1185,18 @@ export function apply(ctx: AppContext, config: Config): void {
         return o?.name && String(o.name).includes(match)
       })
       if (target?.fiber) {
+        // 先确认新代码可加载再拆旧 fiber：import 失败时旧插件和缓存都原样保留。
+        const backup2 = detachCache(loadCache, urls)
         try {
+          const fresh2 = requirePlugin(ctx.loader.unwrapExports(await ctx.loader.import(entryUrlFinal, () => [])))
           if (typeof target.fiber.dispose === 'function') await target.fiber.dispose()
-          const backup2 = new Map<string, any>()
-          for (const u of urls) {
-            backup2.set(u, loadCache.get(u))
-            Map.prototype.delete.call(loadCache, u)
-          }
-          const fresh2 = ctx.loader.unwrapExports(await ctx.loader.import(entryUrlFinal, () => []))
           const nf2 = ctx.registry.plugin(fresh2, target.options.config ?? {}, () => [])
           nf2.entry = target
           target.fiber = nf2
           normalizeEntriesByName(match)
           return `OK: registry 无 runtime，entry.fiber 直接重建（state=${nf2.state}）`
         } catch (e) {
+          restoreCache(loadCache, backup2)
           return 'ERROR: entry 重建失败: ' + (e instanceof Error ? e.stack : String(e))
         }
       }
@@ -1219,18 +1204,14 @@ export function apply(ctx: AppContext, config: Config): void {
     }
 
     // 清缓存（备份以便回滚）
-    const backup = new Map<string, any>()
-    for (const u of urls) {
-      backup.set(u, loadCache.get(u))
-      Map.prototype.delete.call(loadCache, u)
-    }
+    const backup = detachCache(loadCache, urls)
 
     // 重新 import（失败 → 恢复缓存，旧代保留）
     let fresh: any
     try {
-      fresh = ctx.loader.unwrapExports(await ctx.loader.import(entryUrlFinal, () => []))
+      fresh = requirePlugin(ctx.loader.unwrapExports(await ctx.loader.import(entryUrlFinal, () => [])))
     } catch (e) {
-      for (const [u, job] of backup) loadCache.set(u, job)
+      restoreCache(loadCache, backup)
       return 'ERROR: import 失败，已回滚缓存（旧代保留）: ' + (e instanceof Error ? e.stack : String(e))
     }
 
@@ -1305,7 +1286,7 @@ export function apply(ctx: AppContext, config: Config): void {
       }))
     } catch (e) {
       // 整体失败：回滚缓存 + 用旧插件重建
-      for (const [u, job] of backup) loadCache.set(u, job)
+      restoreCache(loadCache, backup)
       try {
         ctx.registry.delete(fresh)
         for (const oldFiber of fibers) {
