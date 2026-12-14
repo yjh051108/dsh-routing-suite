@@ -29,6 +29,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { readdirSync, statSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, rmdirSync, appendFileSync, renameSync, lstatSync, rmSync, readlinkSync, realpathSync } from 'node:fs'
 import { join, relative, dirname, resolve } from 'node:path'
+import { pluginEntryFile } from './entry-file.js'
 import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL, fileURLToPath } from 'node:url'
@@ -529,8 +530,8 @@ interface RegistryEntry {
 
 const FIBER_NAMES = ['pending', 'loading', 'active', 'failed', 'disposed', 'unloading']
 
-/** 递归收集 dir 下所有 .js 的相对路径指纹（mtime + size）。
- * E: 只统计 .js（运行时文件）——跳过 .map/.d.ts（构建产物，不参与运行，
+/** 递归收集 dir 下所有 .js/.mjs 的相对路径指纹（mtime + size）。
+ * E: 只统计 .js/.mjs（运行时文件）——跳过 .map/.d.ts（构建产物，不参与运行，
  * 通常占一半以上）——正确性不变，stat 开销省 50%+。
  * （实测：Windows 上改文件内容不更新父目录 mtime，目录级快路径不可用，
  * 故保留全量 .js 深扫，仅收窄文件范围。） */
@@ -541,8 +542,9 @@ function fingerprintOf(dir: string): string | null {
       for (const entry of readdirSync(base, { withFileTypes: true })) {
         const full = join(base, entry.name)
         if (entry.isDirectory()) {
-          walk(full)
-        } else if (entry.name.endsWith('.js') && !entry.name.endsWith('.d.ts')) {
+          // 根目录 .mjs 入口的包会从包根扫描，跳过依赖目录
+          if (entry.name !== 'node_modules') walk(full)
+        } else if (entry.name.endsWith('.js') || entry.name.endsWith('.mjs')) {
           const st = statSync(full)
           parts.push(`${relative(dir, full)}:${st.mtimeMs}:${st.size}`)
         }
@@ -897,18 +899,28 @@ export function apply(ctx: AppContext, config: Config): void {
     // ⚠️ 匹配必须用 realpath（实测踩坑）：副本目录（如 cloud-restore）不含
     // 包名——按 urlKey（包名）重新匹配会失败。realpathSync(lib) 与 loadCache
     // 的真实 key（realpath URL）一致。
+    // 入口候选：profile 中的同名包与 urlMatch 目录（lib/index.js 或根目录 .mjs main）
+    const candidates: string[] = []
+    try {
+      const name = findEntry(match)?.options?.name
+      if (name) {
+        const parts = name.startsWith('@') ? name.split('/') : [name]
+        candidates.push(pluginEntryFile(join(profileNodeModules, ...parts)))
+      }
+      if (urlMatch) candidates.push(pluginEntryFile(urlMatch))
+    } catch { /* 候选解析失败：按旧的 lib/index.js 后缀匹配 */ }
     let entryUrl: string | undefined
+    for (const candidate of candidates) {
+      try {
+        const target = pathToFileURL(realpathSync(candidate)).href
+        entryUrl = urls.find(u => u === target)
+        if (entryUrl) break
+      } catch { /* 候选不存在 */ }
+    }
+    entryUrl ??= urls.find(u => u.endsWith('/lib/index.js'))
     if (urls.length === 0) {
       let libPath: string | undefined
       try {
-        const entry = findEntry(match)
-        const name = entry?.options?.name
-        const candidates: string[] = []
-        if (name) {
-          const parts = name.startsWith('@') ? name.split('/') : [name]
-          candidates.push(join(profileNodeModules, ...parts, 'lib', 'index.js'))
-        }
-        if (urlMatch) candidates.push(join(urlMatch, 'lib', 'index.js'))
         for (const lib of candidates) {
           if (existsSync(lib)) { libPath = lib; break }
         }
@@ -933,8 +945,6 @@ export function apply(ctx: AppContext, config: Config): void {
         // 重读磁盘（文件损坏时正确拦截）。
         urls = [entryUrl]
       }
-    } else {
-      entryUrl = urls.find(u => u.endsWith('/lib/index.js'))
     }
     if (!entryUrl) return `INFO: 缓存中无匹配且磁盘降级失败 "${urlKey}" 的模块`
     const entryUrlFinal = entryUrl
@@ -945,8 +955,8 @@ export function apply(ctx: AppContext, config: Config): void {
     // 产物新（漏构建）→ audit 留痕提醒（mtime 在 git checkout 场景可能
     // 误报，故只警告不阻断）。
     try {
-      const base = dirname(dirname(fileURLToPath(entryUrlFinal)))
-      const fresh = buildFreshnessProblems(base)
+      const entryDir = dirname(fileURLToPath(entryUrlFinal))
+      const fresh = buildFreshnessProblems(entryUrlFinal.endsWith('/lib/index.js') ? dirname(entryDir) : entryDir)
       if (fresh.block.length > 0) {
         auditLog('reload-blocked-stale', `${urlKey}: ${fresh.block.join('; ')}`)
         return 'ERROR: 重载前构建产物预检失败（先修复再重载，否则前端必挂）：\n- ' + fresh.block.join('\n- ')
@@ -2309,7 +2319,7 @@ export function apply(ctx: AppContext, config: Config): void {
       // 防自毁⑤：watch 自动重载永不触发注入器自重载（改注入器代码 → build →
       // 自动自杀无人兜底）；自重载只允许显式 dev_reload_package 调用。
       if (String(w.match).includes('dsh-super-injector')) continue
-      const fp = fingerprintOf(join(w.dir, 'lib'))
+      const fp = fingerprintOf(dirname(pluginEntryFile(w.dir)))
       if (fp === null) {
         const now = Date.now()
         const prevDang = lastDangleTs.get(w.dir)
@@ -2328,7 +2338,7 @@ export function apply(ctx: AppContext, config: Config): void {
         // 代码继续跑）+ 审计，而不是盲目重载把自己搞死（与手动自重载的
         // 预检拦截同一道防线）。
         reloading = true
-        const libFile = join(w.dir, 'lib', 'index.js')
+        const libFile = pluginEntryFile(w.dir)
         const precheck = existsSync(libFile)
           ? ctx.loader.import(pathToFileURL(libFile).href, () => [])
             .then((ns: unknown) => { const probe = ctx.loader.unwrapExports(ns); return !!(probe && (typeof probe === 'function' || typeof probe.apply === 'function')) })
