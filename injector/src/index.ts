@@ -27,6 +27,7 @@ import type SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import type ToolRegistry from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import { raceBackstop, stageCallBackstopMs } from './stage-call-timeout.js'
 import { readdirSync, statSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, rmdirSync, appendFileSync, renameSync, lstatSync, rmSync, readlinkSync, realpathSync } from 'node:fs'
 import { join, relative, dirname, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -505,6 +506,8 @@ export interface Config {
   intervalMs: number
   /** 监听目录 → 缓存匹配子串（loadCache key 是 realpath，用目录名匹配）。 */
   watches: Array<{ dir: string; match: string }>
+  /** dev_stage_call 兜底等待时限（ms）；0 = 不设。参数带 timeoutMs 时取其 +2 分钟与此值的较大者。 */
+  stageCallTimeoutMs: number
 }
 
 // 显式标注为 Config 接口：junction 化依赖（vendor/cosmokit 等）会让推断类型
@@ -519,6 +522,7 @@ export const Config = z.object({
     dir: z.string().required(),
     match: z.string().required(),
   })).default([]),
+  stageCallTimeoutMs: z.number().default(0),
 }) as unknown as Config
 
 interface RegistryEntry {
@@ -1531,7 +1535,9 @@ export function apply(ctx: AppContext, config: Config): void {
       const t = staged.get(a.name)
       if (!t) return `ERROR: staging 无此工具（${a.name}）——dev_stage_list 查看`
       try {
-        return String(await t.execute(a.args ?? {}, ctx))
+        const backstopMs = stageCallBackstopMs(config.stageCallTimeoutMs, a.args)
+        const run = Promise.resolve(t.execute(a.args ?? {}, ctx))
+        return String(await raceBackstop(run, backstopMs, () => new Error(`dev_stage_call 超时：${a.name} 在 ${Math.round(backstopMs / 1000)}s 内未返回，已中止等待（兜底）`)))
       } catch (e) {
         return 'ERROR: ' + (e instanceof Error ? (e.stack ?? e.message) : String(e))
       }
