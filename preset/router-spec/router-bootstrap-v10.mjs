@@ -37,6 +37,7 @@ export const name = 'router-bootstrap'
 
 /** Prompt assembly, the tools registry, and the LLM route must exist. */
 export const inject = ['systemPrompt', 'tools', 'llm']
+import { AsyncLocalStorage } from 'node:async_hooks'
 
 /** Minimal spec → JSON Schema compiler (subset of defineTool's work). */
 function toJsonSchema(spec) {
@@ -53,6 +54,50 @@ function toJsonSchema(spec) {
 }
 
 export function apply(ctx, config) {
+  // ── DSH 0.4 适配：agent 作用域 restrict（deny 补集）──────────────
+  const sharedLift = globalThis[Symbol.for('router-spec.firstTurnLift04')] ?? (globalThis[Symbol.for('router-spec.firstTurnLift04')] = new Map())
+  const toolsOf = (agent) => agent?.ctx?.tools ?? agent?.ctx?.get?.('tools')
+  const visibleNamesOf = (agent) => {
+    try { const ts = toolsOf(agent); return ts?.getAll ? new Set((ts.getAll(agent) || []).map((t) => t.name)) : new Set() } catch { return new Set() }
+  }
+  function liftFirstTurn(sid) {
+    const prev = sid ? sharedLift.get(sid) : undefined
+    if (prev) { try { prev() } catch { /* ignore */ }; if (sid) sharedLift.delete(sid) }
+  }
+  function isPromoted(session) {
+    return sessionEvents(session).some((event) => event.type === 'tool/call')
+  }
+  function firstTurnCore(agent, session) {
+    const available = visibleNamesOf(agent)
+    const mode = currentMode(session)
+    const core = new Set()
+    if (routerMode === 'standard') core.add('str_replace_editor')
+    else for (const n of coreFor(mode)) core.add(n)
+    const shell = available.has('pwsh') ? 'pwsh' : available.has('bash') ? 'bash' : null
+    if (shell !== null) core.add(shell)
+    const modelId = sessionModels.get(session.id)?.model ?? agent?.options?.model
+    if (/vision/i.test(String(modelId || '')) && available.has('read_image')) core.add('read_image')
+    return core
+  }
+  function applyFirstTurnRestrict(agent, session) {
+    try {
+      if (session === undefined) return
+      if (session.header?.parentSession !== undefined) return
+      const sid = session.id
+      liftFirstTurn(sid)
+      const ts = toolsOf(agent)
+      if (!ts || typeof ts.restrict !== 'function' || typeof ts.getAll !== 'function') return
+      let defs = []
+      try { defs = [...ts.getAll(agent)] } catch { return }
+      const core = firstTurnCore(agent, session)
+      const deny = defs.map((t) => t.name).filter((n) => n && n !== 'run_code' && !core.has(n))
+      if (deny.length === 0) return
+      const disposer = ts.restrict({ deny })
+      if (disposer) sharedLift.set(sid, disposer)
+    } catch (e) { console.error('[router-bootstrap/spec] applyFirstTurnRestrict failed:', e) }
+  }
+  const agentALS = new AsyncLocalStorage()
+
   const overrides = new Map() // session id -> explicit mode (number 0..1)
   const agents = new Map() // session id -> Agent (live handle, in-process only)
   const firstUserText = new Map() // session id -> first REAL user message text (#13)
@@ -98,8 +143,9 @@ export function apply(ctx, config) {
     const text = extractText(message)
     if (!text.trim()) return
     const session = agent?.session
-    if (session !== undefined && !firstUserText.has(session.id)) {
-      firstUserText.set(session.id, text.trim())
+    if (session !== undefined) {
+      if (!firstUserText.has(session.id)) firstUserText.set(session.id, text.trim())
+      if (!isPromoted(session) && session.header?.parentSession === undefined) applyFirstTurnRestrict(agent, session)
     }
   })
 
@@ -127,46 +173,25 @@ export function apply(ctx, config) {
     // 25 步迭代工作流）。
     // spec（深度思考优先）: 分类 persona + 保留全部 sections（首轮超长思维链是特征）。
     const planSection = (assembled.sections || []).find((s) => /plan/i.test(s.name))
-    let sections
-    let core
-    let persona
-    if (routerMode === 'standard') {
-      persona = RL_PERSONA
-      sections = planSection
-        ? [planSection, { name: 'router-persona', text: persona, order: 0 }]
-        : [{ name: 'router-persona', text: persona, order: 0 }]
-      core = new Set(['str_replace_editor']) // RL shape: shell + editor
-    } else {
-      persona = personaFor(mode, modelId)
-      sections = applyPersona(assembled.sections, persona) // keep all other sections
-      core = new Set(legacyCore(mode))
-    }
-
-    if (sessionEvents(session).some((event) => event.type === 'tool/call')) {
-      // Promoted (#44): the RL-standard first-turn trim was a FIRST-REQUEST-ONLY
-      // minimization. After the first durable tool/call the router stops
-      // touching anything — standard mode restores the full sections/contexts;
-      // spec mode keeps its classified persona over the untrimmed list.
+    const promoted = isPromoted(session)
+    if (promoted) {
+      liftFirstTurn(session.id)
+      // Promoted (#44)：首轮裁剪只在首轮；标准模式回落官方全量 sections；spec 模式保留分类 persona 覆盖未裁剪列表。
       if (routerMode === 'standard') return assembled
-      return { ...assembled, sections, contexts: [] }
+      return { ...assembled, sections: applyPersona(assembled.sections, personaFor(mode, modelId)) }
     }
 
-    const available = new Set(assembled.tools.map((tool) => tool.name))
-    const shell = available.has('pwsh') ? 'pwsh' : available.has('bash') ? 'bash' : null
-    if (shell === null) {
-      throw new Error(`${name}: no platform shell in catalog`)
+    if (routerMode === 'standard') {
+      // 首轮：最小 system —— plan 段（若在）+ RL 句 persona 段（0.4 替换 persona-prefix，不另起同名段）
+      const personaSection = (assembled.sections || []).find((s) => s.name === 'deployment:persona-prefix')
+      const base = planSection ? [planSection] : []
+      base.push(personaSection
+        ? { ...personaSection, text: RL_PERSONA }
+        : { name: 'router-persona', text: RL_PERSONA, order: 0 })
+      return { ...assembled, sections: base }
     }
-    core.add(shell)
-    // 视觉模型（v4-flash-vision-exp 等）：首轮面齐平标准模式——read_image 直接可用
-    // （官方已声明 image 输入；首轮即读图，无需等 promoted 全量目录）。
-    if (/vision/i.test(String(modelId || '')) && available.has('read_image')) core.add('read_image')
-
-    return {
-      ...assembled,
-      sections,
-      contexts: [],
-      tools: assembled.tools.filter((tool) => core.has(tool.name)),
-    }
+    // spec 模式首轮：分类 persona + 其余 sections 保留
+    return { ...assembled, sections: applyPersona(assembled.sections, personaFor(mode, modelId)) }
   })
 
   // ── near-field routing guidance for weak mode (P14/P16/P17/P19/P20) ─────
@@ -187,6 +212,7 @@ export function apply(ctx, config) {
   // reachable). Guidance itself is NOT injected here — that would append a
   // pending next-step message and force an extra model round-trip (#55).
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'tool/call') { liftFirstTurn(session.id); return }
     if (event.type !== 'user/message') return
     const data = event.data ?? {}
     if (data.source?.kind !== 'user') return // only real user messages
@@ -206,6 +232,7 @@ export function apply(ctx, config) {
     const agent = payload.agent
     const session = agent?.session
     if (session === undefined) return decision
+    if (isPromoted(session)) liftFirstTurn(session.id)
     const mode = currentMode(session)
     if (bandOf(mode) !== 'weak') return decision // strong modes need no guidance
     const messages = decision.messages ?? []
@@ -227,7 +254,7 @@ export function apply(ctx, config) {
       guides.push({
         id,
         role: 'user',
-        source: { kind: 'plugin', plugin: 'router-bootstrap' },
+        source: { kind: 'plugin:router-bootstrap' },
         content: [{ type: 'text', text: isComplexTask(text) ? GUIDE_DEEP : GUIDE_WEAK }],
       })
     }
@@ -243,10 +270,11 @@ export function apply(ctx, config) {
 
   // ── router visibility & tuning (agent self-optimization) ────────────────
   const registerTool = (tool) => {
+    const execute = tool.execute
     ctx.effect(() => ctx.tools.register({
       ...tool,
       parameters: toJsonSchema(tool.parameters),
-      // output.schema is already a plain JSON Schema; keep it as-is
+      execute: (args, exec) => agentALS.run(exec?.agent, () => execute(args, exec)),
     }))
   }
 
@@ -347,14 +375,11 @@ export function apply(ctx, config) {
   })
 
   function currentSession() {
-    const agent = ctx.get('agent')
-    if (agent !== undefined && agent.session !== undefined) return agent.session
-    const last = [...agents.values()].at(-1)
-    return last?.session
+    const agent = agentALS.getStore() ?? ctx.get('agent') ?? [...agents.values()].at(-1)
+    return agent?.session
   }
 
   function currentAgent() {
-    const session = currentSession()
-    return session === undefined ? undefined : [...agents.values()].find((a) => a.session === session)
+    return agentALS.getStore() ?? ctx.get('agent') ?? [...agents.values()].at(-1)
   }
 }

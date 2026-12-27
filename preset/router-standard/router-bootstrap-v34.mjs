@@ -1,5 +1,7 @@
 /**
- * router-bootstrap (standard v1.20.0): progressive disclosure with zero pre-unlock — each stage sees only its own tools (anti-"haste" main line).
+ * router-bootstrap (standard v1.20.0, DSH 0.4 port): progressive disclosure with zero pre-unlock — each stage sees only its own tools.
+ * 0.4 适配：tools.getAll/restrict(deny) 替代 view/schemas/presentAs；system-prompt/assemble 只改 sections；
+ * 首轮门控改用 agent 作用域 restrict（T0 只留 phase_begin），promoted 后按 stage 放行。
  *
  * 时序（用户定稿）：
  *   T0 首轮 = 纯 RL 句（46 字符）+ phase_begin（唯一确认工具，native；稳定 we）
@@ -22,6 +24,7 @@ import { homedir, tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, rmSync } from 'node:fs'
 import vm from 'node:vm'
+import { AsyncLocalStorage } from 'node:async_hooks'
 
 export const name = 'router-bootstrap'
 export const inject = ['systemPrompt', 'tools', 'llm']
@@ -54,7 +57,7 @@ function toJsonSchema(spec) {
 }
 
 const RL_PERSONA = 'You are a helpful software engineer assistant.'
-const ROUTER_VERSION = 'v1.20.0'
+const ROUTER_VERSION = 'v1.20.0-dsh0.4'
 /* 描述单源（v1.13 审计修复）：main 注册与 own-layer shim 读同一份，杜绝双份漂移。 */
 const DESC = {
   toolsCatalog: '渐进式披露一级：默认只列当前阶段可调工具（未解锁不点名、不预告后续工具）；query 单点白盒（命中未解锁才给相关行，带解锁阶段/交付期标注）；无全量出口——严格按阶段推进，未解锁工具名称不进入视野。行标注=运行时真绑定。',
@@ -102,7 +105,7 @@ const GLOBAL_SAFE = [
 ]
 
 const META_TOOLS = ['phase_advance', 'dev_router_status', 'tools_catalog', 'tools_help']
-const META_LIVE = [...META_TOOLS, 'dev_reload_preset_live', 'dev_page_check', 'phase_begin', 'delivery_check', 'dev_reset_experience']
+const META_LIVE = [...META_TOOLS, 'phase_begin', 'delivery_check', 'dev_reset_experience']
 const META_GOAL = ['get_goal', 'create_goal', 'update_goal']
 const META_ALL = [...META_LIVE, ...META_GOAL]
 
@@ -288,61 +291,40 @@ export function filterToolGuidance(sections, stage, fullNames) {
   })
 }
 
-/** 全量工具名（不受 restrict 过滤）：view(scope).knownNames = restrict 前的继承面 + own layer。 */
+/** 0.4 适配：可见工具面来自 ctx.tools.getAll(scope)。 */
+const CATALOG_KEY = Symbol.for('router-standard.catalogCache04')
+const catalogCache = () => (globalThis[CATALOG_KEY] ??= new Map())
+export function visibleNames(toolsSvc, scope) {
+  try {
+    if (typeof toolsSvc?.getAll !== 'function') return new Set()
+    return new Set((toolsSvc.getAll(scope) || []).map((t) => t.name))
+  } catch { return new Set() }
+}
+
+/** 全量工具名（restrict 之前的目录快照 + 当前可见面）。 */
 function knownToolNames(toolsSvc, scope) {
   try {
-    const names = new Set()
-    const view = typeof toolsSvc?.view === 'function' ? toolsSvc.view(scope) : undefined
-    for (const nm of view?.knownNames ?? []) names.add(nm)
-    if (typeof toolsSvc?.schemas === 'function') {
-      for (const s of toolsSvc.schemas(scope)) { const nm = s.name || s.function?.name; if (nm) names.add(nm) }
-    }
+    const names = visibleNames(toolsSvc, scope)
+    const sid = scope?.session?.id
+    for (const t of (sid ? (catalogCache().get(sid) || []) : [])) if (t?.name) names.add(t.name)
     return names
   } catch { return new Set() }
 }
 
-/** 全量索引（二级披露）：knownNames + 层链原始定义——不随 restrict 阶段过滤（catalog 列全部工具）。 */
+/** 全量索引（二级披露）：目录快照 ∪ 当前可见定义——不随 restrict 阶段过滤（catalog 列全部工具）。 */
 function registryFullIndex(toolsSvc, scope) {
   try {
-    const ls = toolsSvc?.layers
-    const view = typeof toolsSvc?.view === 'function' ? toolsSvc.view(scope) : undefined
-    const names = new Set(view?.knownNames ?? [])
-    if (typeof toolsSvc?.schemas === 'function') {
-      for (const s of toolsSvc.schemas(scope)) { const nm = s.name || s.function?.name; if (nm) names.add(nm) }
+    const out = new Map()
+    const sid = scope?.session?.id
+    for (const t of (sid ? (catalogCache().get(sid) || []) : [])) {
+      if (t?.name) out.set(t.name, { name: t.name, description: t.description || '', parameters: t.parameters || {} })
     }
-    const chain = (typeof ls?.chainLayers === 'function' ? ls.chainLayers(scope) : []) || []
-    const own = typeof ls?.peek === 'function' ? ls.peek(scope) : undefined
-    const layersList = []
-    if (own) layersList.push(own) // v1.18.3：own（scope 自身注册）优先——tools_help 与 wire 同定义，杜绝"描述漂移"
-    layersList.push(...chain)
-    if (ls?.global) layersList.push(ls.global)
-    const findDef = (name) => {
-      for (const layer of layersList) {
-        const lt = layer?.tools
-        let def = typeof lt?.get === 'function' ? lt.get(name) : undefined
-        if (!def && lt && typeof lt.entries === 'function') {
-          for (const [nn, dd] of lt.entries()) if (nn === name) { def = dd; break }
-        }
-        if (def) return def
+    if (typeof toolsSvc?.getAll === 'function') {
+      for (const t of (toolsSvc.getAll(scope) || [])) {
+        if (t?.name && !out.has(t.name)) out.set(t.name, { name: t.name, description: t.description || '', parameters: t.parameters || {} })
       }
-      /* host 兜底（v1.13）：host 注入核心工具（旧 run_code 系）不在层链——从 registry 视图/原始 schemas 反查 */
-      try {
-        if (typeof toolsSvc?.view === 'function') {
-          const d = toolsSvc.view(scope)?.tools?.get?.(name)
-          if (d) return d
-        }
-        if (typeof toolsSvc?.schemas === 'function') {
-          for (const s of toolsSvc.schemas(scope)) {
-            if ((s?.name || s?.function?.name) === name) return s
-          }
-        }
-      } catch { /* 兜底失败不影响 catalog 行展示 */ }
-      return undefined
     }
-    return [...names].sort().map((name) => {
-      const def = findDef(name)
-      return { name, description: def?.description || '', parameters: def?.parameters || {} }
-    })
+    return [...out.values()].sort((a, b) => a.name.localeCompare(b.name))
   } catch { return [] }
 }
 
@@ -358,30 +340,19 @@ export function markerFor(name, stage) {
   return '未解锁' // v1.14：『未解锁』= 尚未进入当前+预放窗口（如 bash 属验证档：阶段1起预放、阶段3全量），非"交付之后才给"
 }
 
-/** 运行时真绑定标记（v1.9）：registry.view(scope).visible 是 SDK 生成的唯一事实源——
- *  visible.has(name) = 该工具在运行时可见（一定可调）；否则一律"未解锁"，绝不谎报。 */
+/** 0.4 适配：运行时可见面 = tools.getAll(scope)（restrict 之后）。 */
 export function runtimeMark(toolsSvc, scope, name) {
   try {
-    if (typeof toolsSvc?.view !== 'function') return markerFor(name, 0)
-    const visible = toolsSvc.view(scope).visible
-    if (typeof visible?.has !== 'function') return markerFor(name, 0)
+    const visible = visibleNames(toolsSvc, scope)
+    if (visible.size === 0) return markerFor(name, 0)
     if (META_ALL.includes(name)) return visible.has(name) ? 'meta' : '未解锁'
     return visible.has(name) ? '可调' : '未解锁'
   } catch { return markerFor(name, 0) }
 }
 
-/** 运行时真实可调列表（v1.14——与 SDK 绑定 100% 同源：visible 全集）。
- *  不再按 STAGES/META 过滤：scope-local 工具（dev_*、engram_* 等宿主插件注册）真实可调也必须列出，
- *  否则状态文本与绑定不一致（"到底能调什么"只能靠试错——用户实测指控）。 */
+/** 0.4 适配：运行时真实可调列表 = tools.getAll(scope) 的名字全集。 */
 export function runtimeCallable(toolsSvc, scope) {
-  try {
-    if (typeof toolsSvc?.view !== 'function') return []
-    const visible = toolsSvc.view(scope).visible
-    const keys = typeof visible?.keys === 'function' ? visible.keys() : []
-    const out = []
-    for (const name of keys) out.push(name) // 全列（运行时真实可调，不按 STAGES/META 过滤）
-    return [...out].sort()
-  } catch { return [] }
+  try { return [...visibleNames(toolsSvc, scope)].sort() } catch { return [] }
 }
 
 /** 参数名速览（一行）：catalog 行内嵌——消灭"猜参数名"摩擦（glob 的 pattern / read 的 file_path / todo_write 的 content 各不相同）。 */
@@ -564,32 +535,54 @@ function markStageConsumed(st, session) {
   if (Array.isArray(events)) st.consumed = events.length
 }
 
-/** restrict 交集修复：per-session disposer（释放旧再设新）。 */
-const restrictLift = new Map()
-/** 跨 generation 共享：新代才能提起旧代设下的 restrict（避免交集叠加）。 */
+/** 0.4 restrict：deny 补集门控（allow 会因未知/缺失名字抛错；deny 接受任何名字）。 */
 const sharedLift = globalThis[Symbol.for('router-standard.restrictLift')] ?? (globalThis[Symbol.for('router-standard.restrictLift')] = new Map())
-/** 跨代共享 override：main 注册与 own-layer shim 必须读写同一张表，否则 status 看不到 mode 覆盖。 */
 const overrideMap = () => globalThis[Symbol.for('router-standard.overrides')] ??= new Map()
+function liftRestrict(sid) {
+  const prev = sid ? sharedLift.get(sid) : undefined
+  if (prev) { try { prev() } catch { /* ignore */ }; if (sid) sharedLift.delete(sid) }
+}
+function toolsOf(agent) {
+  return agent?.ctx?.tools ?? agent?.ctx?.get?.('tools')
+}
+function rememberCatalog(sid, defs) {
+  if (!sid) return
+  catalogCache().set(sid, (defs || []).map((t) => ({ name: t?.name, description: t?.description || '', parameters: t?.parameters || {} })).filter((t) => t.name))
+}
+/** T0：首轮只留 phase_begin（promoted 前） */
+function applyFirstTurnRestrict(agent) {
+  try {
+    const sid = agent?.session?.id
+    if (!sid) return
+    liftRestrict(sid)
+    const toolsSvc = toolsOf(agent)
+    if (!toolsSvc || typeof toolsSvc.restrict !== 'function' || typeof toolsSvc.getAll !== 'function') return
+    let defs = []
+    try { defs = [...toolsSvc.getAll(agent)] } catch { return }
+    rememberCatalog(sid, defs)
+    const deny = defs.map((t) => t.name).filter((n) => n && n !== 'phase_begin' && n !== 'run_code')
+    if (deny.length === 0) return
+    const disposer = toolsSvc.restrict({ deny })
+    if (disposer) sharedLift.set(sid, disposer)
+  } catch (e) { console.error('[router-bootstrap] applyFirstTurnRestrict failed:', e) }
+}
 function applyStageRestrict(agent, stage) {
   try {
     const sid = agent?.session?.id
-    const prev = sid ? sharedLift.get(sid) : undefined
-    if (prev) { try { prev() } catch { /* ignore */ }; if (sid) sharedLift.delete(sid) }
-    // 交付阶段：restrict 释放，全量目录开放（STANDARD-PLAN：阶段3 → 全量开放）
+    liftRestrict(sid)
     if (stage >= STAGES.length - 1) return
-    const toolsSvc = agent.ctx.get('tools')
-    if (toolsSvc && typeof toolsSvc.restrict === 'function') {
-      const allowed = new Set(STAGES.slice(0, windowFor(stage)).flatMap((s) => s.tools).concat(META_ALL))
-      // v1.5：先按 GLOBAL_SAFE 过滤，再按 restrictableNames 过滤——平台性缺失（如 win32 无 bash）
-      // 命名的工具会导致 restrict() 抛 unknown，从而放弃整个阶段门控；双过滤保证门控始终成立。
-      let known = null
-      try { if (typeof toolsSvc.view === 'function') known = new Set(toolsSvc.view(agent).restrictableNames) } catch { /* fall through */ }
-      const allow = [...allowed].filter((t) => GLOBAL_SAFE.includes(t) && (known === null || known.has(t)) && !(memoryMuted(agent.session) && isMemoryTool(t)))
-      if (allow.length === 0) return
-      const disposer = toolsSvc.restrict({ allow })
-      if (sid && disposer) sharedLift.set(sid, disposer)
-    }
-  } catch (e) { console.error('[router-bootstrap] applyStageRestrict failed:', e); /* scope-local names in allow: skip restrict, keep full catalog */ }
+    const toolsSvc = toolsOf(agent)
+    if (!toolsSvc || typeof toolsSvc.restrict !== 'function' || typeof toolsSvc.getAll !== 'function') return
+    let defs = []
+    try { defs = [...toolsSvc.getAll(agent)] } catch { /* ignore */ }
+    rememberCatalog(sid, defs)
+    const allowed = new Set(STAGES.slice(0, windowFor(stage)).flatMap((s) => s.tools).concat(META_ALL))
+    const muted = agent?.session ? memoryMuted(agent.session) : false
+    const deny = defs.map((t) => t.name).filter((n) => n && n !== 'run_code' && (!allowed.has(n) || (muted && isMemoryTool(n))))
+    if (deny.length === 0) return
+    const disposer = toolsSvc.restrict({ deny })
+    if (sid && disposer) sharedLift.set(sid, disposer)
+  } catch (e) { console.error('[router-bootstrap] applyStageRestrict failed:', e) }
 }
 
 export function apply(ctx, config) {
@@ -618,12 +611,31 @@ export function apply(ctx, config) {
   const sessionModels = new Map()
   const shimmedSessions = new Set()
 
+  function syncSessionRestriction(agent) {
+    try {
+      if (!agent?.session || agent.session.header?.parentSession !== undefined) return
+      const session = agent.session
+      const sid = session.id
+      const promoted = sessionEvents(session).some((event) => event.type === 'tool/call')
+      const st = ensureStage()[sid]
+      if (!promoted) {
+        if (st?.guided !== true) applyFirstTurnRestrict(agent)
+      } else if (!sharedLift.has(sid) && st?.guided === true && Number.isInteger(st.stage) && st.stage < STAGES.length - 1) {
+        applyStageRestrict(agent, st.stage)
+      }
+    } catch { /* ignore */ }
+  }
+
+  ctx.on('agent/created', ({ agent }) => { syncSessionRestriction(agent) })
+
   ctx.on('agent/inbox/claimed', ({ agent, message }) => {
     if (message?.source?.kind !== 'user') return
     const text = extractText(message)
     if (!text.trim()) return
     const session = agent?.session
-    if (session !== undefined && !firstUserText.has(session.id)) firstUserText.set(session.id, text.trim())
+    if (session === undefined) return
+    if (!firstUserText.has(session.id)) firstUserText.set(session.id, text.trim())
+    syncSessionRestriction(agent)
   })
 
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
@@ -635,44 +647,31 @@ export function apply(ctx, config) {
     agents.set(session.id, agent)
 
     const selectedModel = assembled.variables?.model
-      ? { provider: assembled.variables?.provider, model: assembled.variables.model }
+      ? { provider: assembled.variables?.provider, model: assembled.variables?.model }
       : undefined
     if (selectedModel?.model) sessionModels.set(session.id, selectedModel)
 
     const promoted = sessionEvents(session).some((event) => event.type === 'tool/call')
-    const planSection = (assembled.sections || []).find((s) => /plan/i.test(s.name))
-    const baseSections = planSection
-      ? [planSection, { name: 'router-persona', text: RL_PERSONA, order: 0 }]
-      : [{ name: 'router-persona', text: RL_PERSONA, order: 0 }]
+    const sectionsIn = assembled.sections || []
+    const baseSections = sectionsIn
+      .filter((s) => /plan/i.test(s.name) || s.name === 'deployment:persona-prefix')
+      .map((s) => (s.name === 'deployment:persona-prefix' ? { ...s, text: RL_PERSONA } : s))
 
     if (!promoted) {
-      // 首轮：无 restrict + 工具面只留 phase_begin（纯 RL 条件 = 稳定 we）
-      return { ...assembled, sections: baseSections, contexts: [], tools: assembled.tools.filter((tool) => tool.name === 'phase_begin') }
+      return { ...assembled, sections: baseSections }
     }
 
     // promoted：官方 sections 回流（persona 保持 RL 句）+ 引导带宽控 + 阶段声明 + 常驻段
     const stage = ensureStage()[session.id]?.stage ?? 0
-    const toolsSvc = agent?.ctx?.get?.('tools')
+    const toolsSvc = toolsOf(agent)
     const fullNames = knownToolNames(toolsSvc, agent)
-    const sections = filterToolGuidance((assembled.sections || []).map((s) =>
-      /persona/i.test(s.name) ? { ...s, text: RL_PERSONA } : s
+    const sections = filterToolGuidance((sectionsIn).map((s) =>
+      s.name === 'deployment:persona-prefix' ? { ...s, text: RL_PERSONA } : s
     ), stage, fullNames)
-    // v1.18.1 口径统一：先安装 meta shim，再基于同一注册面渲染 stageText（与 dev_router_status 同源）
-    if (!shimmedSessions.has(session.id)) {
-      try { installMetaShim(agent, { installStage: true, stage }); shimmedSessions.add(session.id) } catch { /* ignore */ }
-    }
     sections.push({ name: 'router-stage', order: 1, text: stageText(stage, muteAwareList(runtimeCallable(toolsSvc, agent), memoryMuted(session)), memoryMuted(session), firstUserTask(session)) })
-    // 声明与主动性常驻（人设常驻：不经压缩丢失；bootstrap 消息可能被 compaction 剪掉）
     sections.push({ name: 'router-decl', order: 2, text: PROGRESSIVE_DECL })
     sections.push({ name: 'router-proactivity', order: 3, text: PRESSURE_GUIDE.replace(/^\n+/, '') })
-    const available = new Set(assembled.tools.map((tool) => tool.name))
-    if (available.has('run_code')) {
-      const staged = buildStagedSdk(sections, stage)
-      if (staged) {
-        return { ...assembled, sections: sections.map((s) => (s.name === 'tools:sdk' ? staged : s)), contexts: [] }
-      }
-    }
-    return { ...assembled, sections, contexts: [] }
+    return { ...assembled, sections }
   })
 
   // ── 自主路由（pre-step）：调用下一档工具 → 自动推进阶段 ──────────────────
@@ -694,9 +693,8 @@ export function apply(ctx, config) {
     // 只有当前阶段真实可调（view.visible）的工具调用才触发直达推进。
     let advanceCalls = toolCalls
     try {
-      const ts = agent?.ctx?.get?.('tools')
-      const vis = ts?.view?.(agent)?.visible
-      if (vis && typeof vis.has === 'function') advanceCalls = toolCalls.filter((c) => !c.name || vis.has(c.name))
+      const vis = visibleNames(toolsOf(agent), agent)
+      if (vis.size > 0) advanceCalls = toolCalls.filter((c) => !c.name || vis.has(c.name))
     } catch { /* 无法判定时回退旧语义：全部调用参与推进 */ }
     const nextStage = autoAdvance(st.stage, advanceCalls, text)
     if (nextStage > st.stage) {
@@ -705,17 +703,19 @@ export function apply(ctx, config) {
       st.lastAdvance = { at: Date.now(), reason: 'auto:' + advanceCalls.map((c) => c.name).filter(Boolean).join(',') }
       saveStageState()
       applyStageRestrict(agent, nextStage)
-      try { installMetaShim(agent, { installStage: true }) } catch { /* ignore */ }
       // 阶段变化由 system prompt stageText 与 dev_router_status 呈现（不插用户消息打断）
     }
     return decision
   })
 
   // ── 工具注册 ─────────────────────────────────────────────────────────────
+  const agentALS = new AsyncLocalStorage()
   const registerTool = (tool) => {
+    const execute = tool.execute
     ctx.effect(() => ctx.tools.register({
       ...tool,
       parameters: toJsonSchema(tool.parameters),
+      execute: (args, exec) => agentALS.run(exec?.agent, () => execute(args, exec)),
     }))
   }
 
@@ -743,7 +743,6 @@ export function apply(ctx, config) {
         state[sid] = { stage: 0, guided: true }
         saveStageState()
         applyStageRestrict(currentAgent(), 0)
-        try { installMetaShim(currentAgent(), { installStage: false, stage: 0 }) } catch { /* ignore */ }
         try {
           const toolsSvc = currentAgent()?.ctx?.get?.('tools')
           if (toolsSvc && typeof toolsSvc.presentAs === 'function') toolsSvc.presentAs('native')
@@ -755,7 +754,7 @@ export function apply(ctx, config) {
           currentAgent()?.inbox.append('next-step', {
             id: 'bootstrap-fresh-' + Date.now(),
             role: 'user',
-            source: { kind: 'plugin', plugin: 'router-bootstrap' },
+            source: { kind: 'plugin:router-bootstrap' },
             content: [{ type: 'text', text: guide }],
           })
         } catch { /* skip */ }
@@ -776,7 +775,6 @@ export function apply(ctx, config) {
       existing.guided = true
       saveStageState()
       applyStageRestrict(currentAgent(), 0)
-      try { installMetaShim(currentAgent(), { installStage: false, stage: 0 }) } catch { /* ignore */ }
       try {
         const toolsSvc = currentAgent()?.ctx?.get('tools')
         if (toolsSvc && typeof toolsSvc.presentAs === 'function') toolsSvc.presentAs('native') // v1.15 定案：wire = restrict 过滤后的可见工具（注入面+调用面同时阶段化，SDK 段归零——39K 注意力税消失），且所有工具直接可调（无折叠）。both 的双注入态（wire 全量 + SDK 全量）已废弃
@@ -788,7 +786,7 @@ export function apply(ctx, config) {
         currentAgent()?.inbox.append('next-step', {
           id: 'bootstrap-' + Date.now(),
           role: 'user',
-          source: { kind: 'plugin', plugin: 'router-bootstrap' },
+          source: { kind: 'plugin:router-bootstrap' },
           content: [{ type: 'text', text: guide }],
         })
       } catch { /* skip */ }
@@ -817,7 +815,6 @@ export function apply(ctx, config) {
       state[sid].lastAdvance = { at: Date.now(), reason: args?.reason ? String(args.reason) : null }
       saveStageState()
       applyStageRestrict(currentAgent(), next)
-      try { installMetaShim(currentAgent(), { installStage: true }) } catch { /* ignore */ }
       // 阶段变化由 system prompt stageText 与 dev_router_status 呈现（不插用户消息打断）
       const muted = memoryMuted(session)
       const newTools = muteAwareList(STAGES[next].tools, muted)
@@ -937,345 +934,31 @@ export function apply(ctx, config) {
   })
 
 
-  /** forwarding shim：注册到 target 的**自身 scope**（own layer 不受旧 restrict 相交过滤），
-   *  让当前热重载会话立即看到 meta 工具。 */
-  function installMetaShim(agent, opts) {
-    const installStage = opts?.installStage !== false
-    const curStage = opts?.stage ?? (agent?.session?.id ? ensureStage()[agent.session.id]?.stage ?? 0 : 0)
-    const toolsSvc = agent?.ctx?.get?.('tools')
-    if (!toolsSvc || typeof toolsSvc.register !== 'function' || typeof toolsSvc.schemas !== 'function') return 0
-    const sid = agent.session?.id || ''
-    const make = (def) => {
-      try {
-        try { toolsSvc?.layers?.scoped?.get?.(agent)?.tools?.data?.delete?.(def.name) } catch { /* own-layer 可能在别处 */ }
-        toolsSvc.register({
-          name: def.name,
-          description: def.description,
-          parameters: toJsonSchema(def.parameters),
-          // v1.6 修复（三轮实弹 P0）：shim 此前把所有 meta 工具的输出硬编码为 string——
-          // dev_page_check 返回对象 → "invalid output: value must be a string"，工具整体不可用。
-          // 有 def.output 的（对象 schema + 专属 render）透传；无的保持字符串兼容。
-          output: def.output ? { schema: def.output.schema, render: def.output.render } : { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
-          execute: def.execute,
-        })
-        return 1
-      } catch { return 0 }
-    }
-    // 全量索引（共享实现）：二级披露按需查，不随 restrict 阶段过滤（计划书：catalog 列全部工具）。
-    const allSchemas = () => registryFullIndex(toolsSvc, agent)
-    const stageOf = () => ensureStage()[sid]?.stage ?? 0
-    let n = 0
-
-    n += make({
-      name: 'tools_catalog',
-      description: DESC.toolsCatalog,
-      parameters: { query: { type: 'string', description: '关键词（单点白盒：命中未解锁工具时只给相关行，带解锁阶段/交付期标注）' }, domain: { type: 'string', description: '域筛选' } },
-      execute: async (args) => {
-        const q = String(args?.query || '').toLowerCase()
-        const d = String(args?.domain || '').toLowerCase()
-        const dom = categorizeDomain
-        const rows = allSchemas().map((s) => ({
-          name: s.name || s.function?.name,
-          desc: (s.description || s.function?.description || ''),
-          mark: runtimeMark(toolsSvc, agent, s.name || s.function?.name || ''),
-          parameters: s.parameters || s.function?.parameters || {},
-        })).filter((t) => t.name).sort((a, b) => a.name.localeCompare(b.name)).filter((t) => {
-          if (d && dom(t.name, t.desc) !== d) return false
-          if (q && !(t.name + ' ' + t.desc).toLowerCase().includes(q)) return false
-          if (!q && t.mark === '未解锁') return false // v1.18 注意力盲区：默认不点名未解锁工具；query 命中即按需白盒
-          return true
-        })
-        if (rows.length === 0) return '（无匹配工具）'
-        return rows.map((t) => {
-          const extra = catalogMarkExtra(t.name, t.mark, stageOf())
-          return '- ' + t.name + ' [' + t.mark + ']' + extra + ' — ' + t.desc.split(/\n|\. /)[0].slice(0, 90) + ' (' + paramHint(t.parameters) + ')'
-        }).join('\n')
-      },
-    })
-
-    n += make({
-      name: 'tools_help',
-      description: DESC.toolsHelp,
-      parameters: { name: { type: 'string', required: true, description: '工具名' } },
-      execute: async (args) => {
-        const wanted = String(args?.name || '').trim()
-        const s = allSchemas().find((x) => (x.name || x.function?.name) === wanted)
-        if (!s) return '未知工具: ' + wanted + '（先用 tools_catalog 查）'
-        const params = s.parameters || s.function?.parameters || {}
-        const props = params.properties || {}
-        const required = params.required || []
-        const mark = runtimeMark(toolsSvc, agent, wanted)
-        const unlock = helpUnlockLine(wanted, mark)
-        const lines = ['工具: ' + wanted + ' [' + mark + ']', unlock, '描述: ' + (s.description || s.function?.description || '')].filter(Boolean)
-        for (const [k, v] of Object.entries(props)) lines.push('  ' + k + ': ' + (v.type || 'any') + (required.includes(k) ? '（必需）' : '') + ' — ' + (v.description || ''))
-        return lines.join('\n')
-      },
-    })
-
-    n += make({
-      name: 'dev_router_status',
-      description: DESC.routerStatus,
-      parameters: {},
-      execute: async () => {
-        const sum = stageSummary(stageOf())
-        const mode = overrideMap().get(sid) ?? sessionMode(agent?.session)
-        const cur = stageOf()
-        return 'router=standard (own-layer shim, ' + ROUTER_VERSION + ')\nphase=' + sum.name + ' (' + sum.stage + '/3)\ncallable(runtime)=' + muteAwareList(runtimeCallable(agent.ctx?.get?.('tools'), agent), memoryMuted(agent?.session)).join(', ') + '\npresentation=' + readPresentation(agent) + '\nmode=' + fmtMode(mode) + ' (band=' + bandFor(mode) + ')\npersona=' + RL_PERSONA + '\noverride=' + (overrideMap().has(sid) ? String(overrideMap().get(sid)) : 'auto') + '\npreset=' + (ctx.get('agentPresets')?.composedPreset?.(agent.ctx) ?? 'unknown') + '\ngoalTools=get_goal/create_goal/update_goal\nlastAdvance=' + (() => { const la = (ensureStage()[sid] || {}).lastAdvance; return la && Number.isFinite(la.at) ? new Date(la.at).toISOString() + (la.reason ? ' (' + la.reason + ')' : '') : 'none' })() + (cur >= STAGES.length - 1 ? '\nfullCatalog=restrict released (all tools open)' : '')
-      },
-    })
-
-    n += make({
-      name: 'phase_advance',
-      description: DESC.phaseAdvance,
-      parameters: { reason: { type: 'string', description: '推进理由（可选）' } },
-      execute: async (args) => {
-        const st = (ensureStage()[sid] ??= { stage: 0, guided: false })
-        if (st.stage >= STAGES.length - 1) return 'already at the last stage (' + STAGES[st.stage].name + '); full catalog is open'
-        st.stage += 1
-        markStageConsumed(st, agent?.session)
-        st.lastAdvance = { at: Date.now(), reason: args?.reason ? String(args.reason) : null }
-        saveStageState()
-        applyStageRestrict(agent, st.stage)
-        try { installMetaShim(agent, { installStage: true }) } catch { /* ignore */ }
-        const muted = memoryMuted(agent?.session)
-        const newTools = muteAwareList(STAGES[st.stage].tools, muted)
-        const preTools = muteAwareList(preUnlockedFor(st.stage), muted)
-        const card = (nm) => {
-          const found = allSchemas().find((x) => (x.name || x.function?.name) === nm)
-          return nm + (found ? ' — ' + (found.description || found.function?.description || '').split(/\n|\. /)[0].slice(0, 46) : '')
-        }
-        return 'advanced to phase ' + st.stage + ': ' + STAGES[st.stage].name
-          + '\nNew this stage: ' + newTools.map(card).join(' | ')
-          + (preTools.length ? '\nPre-unlocked (already callable): ' + preTools.map(card).join(' | ') : '')
-          + '\nNext goal: ' + STAGES[st.stage].name + ' — complete it via its completion signal (todo_write/exit_plan_mode/delivery_check) or phase_advance.'
-      },
-    })
-
-    n += make({
-      name: 'delivery_check',
-      description: DESC.deliveryCheck,
-      parameters: {
-        file: { type: 'string', required: true, description: '交付物文件路径' },
-        url: { type: 'string', description: '可选页面地址（自动编码）' },
-        timeoutMs: { type: 'number' }, virtualTimeMs: { type: 'number' }, retry: { type: 'boolean' },
-        requireSmoke: { type: 'boolean', description: '默认 true：页面产物必须 smoke（省略 url 即 FAIL，不再可绕过）' },
-        evidence: { type: 'object', description: '证据清单（结构见 tools_help）：{ items: [{ label, kind ∈ file|page|image|run|test|text|external|numeric, target?, result?, reviewed? }] }——页面类要求至少一项 reviewed:true 视觉证据', properties: {
-          items: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
-            kind: { type: 'string', enum: ['file','page','image','run','test','text','external','numeric'] },
-            label: { type: 'string' }, target: { type: 'string' }, result: { type: 'string' }, reviewed: { type: 'boolean' },
-          }, required: ['kind', 'label'] } },
-        }, required: ['items'] },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            ok: { type: 'boolean' },
-            checks: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' }, pass: { type: 'boolean' }, detail: { type: 'string' } }, required: ['name', 'pass', 'detail'] } },
-          },
-          required: ['ok', 'checks'],
-        },
-        render: deliveryCheckRender,
-      },
-      execute: async (args) => await deliveryCheck(ctx, args),
-    })
-
-    n += make({
-      name: 'dev_reload_preset_live',
-      description: '预设热重载（当前会话即时生效；own-layer shim 版）。',
-      parameters: { targetSessionId: { type: 'string', description: '目标会话 id（缺省 = 当前会话）' } },
-      execute: async (shimArgs) => {
-        const ap2 = ctx.get('agentPresets')
-        const target2 = shimArgs?.targetSessionId ? (ctx.get('agents')?.get?.(String(shimArgs.targetSessionId)) ?? agent) : agent
-        if (!ap2 || !target2) return 'ERROR: agentPresets/target 不可用'
-        const targetSid2 = shimArgs?.targetSessionId || target2.session?.id || sid
-        const before2 = ap2.composedPreset(target2.ctx) ?? 'unknown'
-        if (before2 === 'unknown') return 'ERROR: 未加入预设'
-        const ymlFile2 = join(process.env.DSH_HOME || homedir(), '.agent-presets', before2, 'agent.cordis.yml')
-        let yml2 = ''
-        try { yml2 = readFileSync(ymlFile2, 'utf8') } catch (e) { return 'ERROR: 读取失败 ' + String(e) }
-        const refRe2 = /(name: \.\/[A-Za-z0-9._-]+\.mjs)(\?v=\d+)?/g
-        const b2 = []
-        yml2 = yml2.replace(refRe2, (whole, base, query) => {
-          const cur = query ? Number(query.slice(3)) : 0
-          b2.push(base.split('/').pop() + '->?v=' + (cur + 1))
-          return base + '?v=' + (cur + 1)
-        })
-        if (!b2.length) return 'ERROR: 无相对 .mjs 引用'
-        writeFileSync(ymlFile2, yml2, 'utf8')
-        const stage2 = ensureStage()[targetSid2]?.stage ?? 0
-        await ap2.recompose(target2.ctx, before2)
-        applyStageRestrict(target2, stage2)
-        const shimN = installMetaShim(target2)
-        return 'OK: shim live reloaded\n- bump: ' + b2.join(', ') + '\n- before=' + before2 + ' after=' + (ap2.composedPreset(target2.ctx) ?? before2) + '\n- shim=' + shimN
-      },
-    })
-
-
-    const goalsValue = (goal) => goal === void 0 ? { goal: null } : { goal: { id: goal.id, revision: goal.revision, objective: goal.objective, phase: goal.phase, roundsStarted: goal.roundsStarted, maxGoalRounds: goal.maxGoalRounds, ...goal.blockedReason === void 0 ? {} : { blockedReason: { code: goal.blockedReason.code, message: goal.blockedReason.message } } }, activation: goal.activation }
-    const goalExec = (exec) => {
-      const theAgent = (exec && exec.agent) || agent
-      if (!theAgent) throw new Error('goal tools require a calling agent')
-      const agentsSvc = ctx.get('agents')
-      if (!agentsSvc || agentsSvc.get(theAgent.id) !== theAgent || theAgent.status !== 'running' || (agentsSvc.currentInitiator && agentsSvc.currentInitiator() !== theAgent)) throw new Error('goal tools require the exact live calling agent inside its active driver')
-      const evs = sessionEvents(theAgent.session)
-      for (let i = evs.length - 1; i >= 0; i--) {
-        if (evs[i]?.type === 'turn/end') throw new Error('goal tools require an open model turn')
-        if (evs[i]?.type === 'turn/start') return { agent: theAgent, events: evs.slice(i + 1) }
-      }
-      throw new Error('goal tools require an open model turn')
-    }
-    const goalCompleteAuthority = (execution) => {
-      if (execution.events.some((e) => e.type === 'user/message' && e.data?.source?.kind === 'user')) return { kind: 'direct-human' }
-      const goalsSvc = ctx.get('goals')
-      const goal = goalsSvc?.get?.(execution.agent)
-      if (goal !== void 0 && execution.events.some((e) => e.type === 'user/message' && e.data?.source?.kind === 'goal' && e.data.source.goalId === goal.id && e.data.source.revision === goal.revision && e.data.source.round === goal.roundsStarted)) return { kind: 'goal-round', goal }
-      throw new Error('complete and blocked require a direct human turn or the current goal round')
-    }
-    n += make({
-      name: 'get_goal',
-      description: 'Read the current same-session goal, including its exact id/revision, objective, phase, rounds, and activation. (own-layer shim)',
-      parameters: {},
-      execute: async (_args, exec) => JSON.stringify(goalsValue(ctx.get('goals')?.get?.(goalExec(exec).agent))),
-    })
-    n += make({
-      name: 'create_goal',
-      description: 'Create one persisted same-session completion goal for a long-running objective. (own-layer shim)',
-      parameters: { objective: { type: 'string', required: true }, max_goal_rounds: { type: 'number' } },
-      execute: async (args, exec) => {
-        const execution = goalExec(exec)
-        if (!execution.events.some((e) => e.type === 'user/message' && e.data?.source?.kind === 'user')) throw new Error('create requires a direct human turn')
-        const goal = ctx.get('goals').create(execution.agent, { objective: String(args.objective), ...args.max_goal_rounds === void 0 ? {} : { maxGoalRounds: args.max_goal_rounds } })
-        return JSON.stringify(goalsValue(goal))
-      },
-    })
-    n += make({
-      name: 'update_goal',
-      description: 'Update the exact current goal revision. complete/blocked allowed in the current goal round. (own-layer shim)',
-      parameters: { goal_id: { type: 'string', required: true }, revision: { type: 'number', required: true }, action: { type: 'string', required: true }, objective: { type: 'string' }, max_goal_rounds: { type: 'number' }, blocked_reason: { type: 'string' } },
-      execute: async (args, exec) => {
-        const execution = goalExec(exec)
-        const goalsSvc = ctx.get('goals')
-        const ref = { id: args.goal_id, revision: args.revision }
-        if (args.action === 'complete' || args.action === 'blocked') {
-          const authority = goalCompleteAuthority(execution)
-          if (args.action === 'blocked' && authority.kind === 'goal-round' && authority.goal.roundsStarted < 3) throw new Error('blocked requires at least 3 consecutive goal rounds')
-          const goal = args.action === 'complete' ? goalsSvc.complete(execution.agent, ref) : goalsSvc.block(execution.agent, ref, { code: 'model-reported', message: String(args.blocked_reason || '') })
-          if (authority.kind === 'goal-round' && exec && typeof exec.deferContext === 'function') {
-            exec.deferContext({ role: 'user', source: { kind: 'plugin', plugin: 'tool-goal', form: 'notice' }, content: [{ type: 'text', text: args.action === 'complete' ? '<goal_complete>' : '<goal_blocked>' }] })
-          }
-          return JSON.stringify(goalsValue(goal))
-        }
-        throw new Error('shim update_goal supports complete/blocked only here: edit/pause/resume require direct human + full adapter')
-      },
-    })
-
-    n += make({
-      name: 'dev_reset_experience',
-      description: '回到初档（阶段 0）并清空阶段工具（meta/goal 保留），用于在本会话内从头体验渐进披露；用 todo_write 可触发自动推进。',
-      parameters: {},
-      execute: async () => {
-        const st = (ensureStage()[sid] ??= { stage: 0, guided: false })
-        st.stage = 0
-        markStageConsumed(st, agent?.session)
-        saveStageState()
-        applyStageRestrict(agent, 0)
-        const ownT = toolsSvc?.layers?.scoped?.get?.(agent)?.tools
-        for (const nm of STAGE_HOST) { try { ownT?.data?.delete?.(nm) } catch { /* ignore */ } }
-        installMetaShim(agent, { installStage: false, stage: 0 })
-        return 'reset to phase 0: ' + STAGES[0].name + '（stage tools cleared; meta/goal retained）——现在用 todo_write 触发自动推进'
-      },
-    })
-
-        // 从 scope 链收集真实 stage 工具（mount layer 的 write/edit/pwsh 等），按当前阶段解锁到 target 自身 scope
-    const STAGE_3_TOOLS = [...STAGES[3].tools]
-    const STAGE_2_TOOLS = [...STAGES[2].tools]
-    const STAGE_HOST = [...STAGE_2_TOOLS, ...STAGE_3_TOOLS]
-    const wanted = installStage ? [...(curStage >= 2 ? STAGE_2_TOOLS : []), ...(curStage >= 3 ? STAGE_3_TOOLS : [])] : []
-    const layerSvc = toolsSvc?.layers
-    const chainFn = layerSvc && typeof layerSvc.chainLayers === 'function' ? layerSvc.chainLayers.bind(layerSvc) : void 0
-    const scopeCandidates = []
-    try { if (agent !== void 0) scopeCandidates.push(agent) } catch { /* ignore */ }
-    try { if (agent?.ctx !== void 0) scopeCandidates.push(agent.ctx) } catch { /* ignore */ }
-    const seen = new Set()
-    for (const name of wanted) {
-      if (seen.has(name)) continue
-      for (const scope of scopeCandidates) {
-        let chain = []
-        try { if (typeof chainFn === 'function') chain = chainFn(scope) || [] } catch { continue }
-        for (const layer of chain) {
-          const lt = layer?.tools
-          let def = void 0
-          try { def = lt?.get?.(name) } catch { /* ignore */ }
-          if (!def && lt && typeof lt.entries === 'function') {
-            try { for (const [nn, dd] of lt.entries()) if (nn === name) { def = dd; break } } catch { /* ignore */ }
-          }
-          if (def) {
-            try {
-              try { toolsSvc?.layers?.scoped?.get?.(agent)?.tools?.data?.delete?.(name) } catch { /* ignore */ }
-              toolsSvc.register(def); n += 1; seen.add(name)
-            } catch { /* duplicate/无效 */ }
-          }
-        }
-      }
-    }
-    return n
-  }
-
   registerTool({
-    name: 'dev_reload_preset_live',
-    description: '预设热重载（当前会话即时生效）：bump agent.cordis.yml 相对 .mjs 的 ?v=N → AgentPresets.recompose 把本 agent 重链到新 generation。仅在同预设自身向前兼容升级时使用（否则已记录工具调用可能在新代不可见）。',
-    parameters: { targetSessionId: { type: 'string', description: '目标会话 id（缺省 = 当前会话）' } },
+    name: 'dev_reset_experience',
+    description: '回到初档（阶段 0）并清空阶段工具门控（meta/goal 保留），用于在本会话内从头体验渐进披露；用 todo_write 可触发自动推进。',
+    parameters: {},
     output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
-    async execute(args) {
-      const ap = ctx.get('agentPresets')
-      const agentsSvc = ctx.get('agents')
-      let agent = currentAgent()
-      let label = 'current'
-      if (args && args.targetSessionId) {
-        const found = agentsSvc?.get(String(args.targetSessionId))
-        agent = found ?? null
-        label = String(args.targetSessionId)
-      }
-      if (!ap || !agent) return 'ERROR: agentPresets/agent 不可用 (target=' + label + ')'
-      const before = ap.composedPreset(agent.ctx) ?? 'unknown'
-      if (before === 'unknown') return 'ERROR: 当前 agent 未加入预设'
-      const home = process.env.DSH_HOME || homedir()
-      const presetDir = join(home, '.agent-presets', before)
-      const ymlFile = join(presetDir, 'agent.cordis.yml')
-      let yml = ''
-      try { yml = readFileSync(ymlFile, 'utf8') } catch (e) { return 'ERROR: 读取失败 ' + ymlFile + ' ' + String(e) }
-      const refRe = /(name: \.\/[A-Za-z0-9._-]+\.mjs)(\?v=\d+)?/g
-      let bumped = []
-      let matched = false
-      yml = yml.replace(refRe, (whole, base, query) => {
-        matched = true
-        const cur = query ? Number(query.slice(3)) : 0
-        bumped.push(base.split('/').pop() + ' -> ?v=' + (cur + 1))
-        return base + '?v=' + (cur + 1)
-      })
-      if (!matched) return 'ERROR: 无相对 .mjs 引用'
-      writeFileSync(ymlFile, yml, 'utf8')
-      const targetSid = (args && args.targetSessionId) || currentSession()?.id || agent.session?.id || ''
-      const stage = ensureStage()[targetSid]?.stage ?? 0
-      const preset = await ap.recompose(agent.ctx, before)
-      applyStageRestrict(agent, stage)
-      const after = ap.composedPreset(agent.ctx) ?? preset?.id ?? 'unknown'
-      const shimN = installMetaShim(agent)
-      return 'OK: live reloaded\n- bump: ' + bumped.join(', ') + '\n- before: ' + before + '\n- after: ' + after + '\n- shim: ' + shimN + '\n本工具调用仍跑在旧代；下一轮请求即挂载新一代。'
+    execute: async () => {
+      const agent = currentAgent()
+      const session = agent?.session
+      if (session === undefined) return 'no agent session'
+      const st = (ensureStage()[session.id] ??= { stage: 0, guided: true })
+      st.stage = 0
+      st.guided = true
+      markStageConsumed(st, session)
+      saveStageState()
+      applyStageRestrict(agent, 0)
+      return 'reset to phase 0: ' + STAGES[0].name + '（stage tools cleared; meta/goal retained）——现在用 todo_write 触发自动推进'
     },
   })
 
   function currentSession() {
-    const agent = ctx.get('agent')
-    if (agent !== undefined && agent.session !== undefined) return agent.session
-    const last = [...agents.values()].at(-1)
-    return last?.session
+    const agent = agentALS.getStore() ?? ctx.get('agent') ?? [...agents.values()].at(-1)
+    return agent?.session
   }
   function currentAgent() {
-    const session = currentSession()
-    return session === undefined ? undefined : [...agents.values()].find((a) => a.session === session)
+    return agentALS.getStore() ?? ctx.get('agent') ?? [...agents.values()].at(-1)
   }
 }
 
