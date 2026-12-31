@@ -1607,27 +1607,17 @@ export function apply(ctx: AppContext, config: Config): void {
     return entry.fiber ? (FIBER_NAMES[entry.fiber.state] ?? `state:${entry.fiber.state}`) : 'no-fiber'
   }
 
-  /** 等待 fiber 稳定（active/failed），最多 timeoutMs；返回最终状态。
-   *  ⚠️ 超时不等于失败：fiber 可能仍在 loading（插件 apply 慢/异步初始化）——
-   *  文案区分"真失败"（failed）与"检查超时"（功能以实际为准，可
-   *  dev_plugin_status 复核）。 */
-  function waitFiberStable(entry: any, timeoutMs = 3000): Promise<string> {
+  /** 3 秒常规等待和 2 秒宽限期共用一个截止时间。超时不代表加载失败。 */
+  function waitFiberStable(entry: any): Promise<string> {
     return new Promise((resolve) => {
-      let retried = false
-      let start = Date.now()
+      const deadline = Date.now() + 5000
       const check = () => {
         const st = stateOf(entry)
-        if (st === 'active') { clearInterval(iv); resolve(st); return }
-        if (st === 'failed') { clearInterval(iv); resolve(st + '（失败）'); return }
-        if (Date.now() - start > timeoutMs) {
-          clearInterval(iv)
-          // 超时但非 failed：多数是 loading 未转完（apply 异步）——
-          // 再给 2 秒重试一次，仍不稳定则如实标注"检查超时（功能以实际为准）"
-          if (retried) { resolve(st + '（检查超时，功能以实际为准）'); return }
-          retried = true
-          start = Date.now()
-          return
-        }
+        if (st === 'active') resolve(st)
+        else if (st === 'failed') resolve(st + '（失败）')
+        else if (Date.now() >= deadline) resolve(st + '（检查超时，功能以实际为准）')
+        else return
+        clearInterval(iv)
       }
       const iv = setInterval(check, 50)
       check()
